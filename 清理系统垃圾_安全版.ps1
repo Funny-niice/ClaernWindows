@@ -51,6 +51,105 @@ function Get-SelectedItemsFromInput {
     return @($Items | Where-Object { $selectedIds.ContainsKey([string]$_.Id) })
 }
 
+function Get-RunningApplicationWarnings {
+    param(
+        [object[]]$Items,
+        [hashtable]$CategoryProcessNames,
+        [scriptblock]$ProcessProvider = { param($Name) Get-Process -Name $Name -ErrorAction SilentlyContinue }
+    )
+
+    $warnings = @()
+    foreach ($item in $Items) {
+        if (-not $CategoryProcessNames.ContainsKey($item.Name)) {
+            continue
+        }
+
+        $runningNames = @()
+        foreach ($processName in @($CategoryProcessNames[$item.Name])) {
+            try {
+                if (@(& $ProcessProvider $processName).Count -gt 0) {
+                    $runningNames += $processName
+                }
+            } catch {
+                # 进程检测失败不阻止清理；最终删除结果仍会报告被占用文件。
+            }
+        }
+        if ($runningNames.Count -gt 0) {
+            $warnings += [pscustomobject]@{
+                Item         = $item
+                ProcessNames = @($runningNames)
+            }
+        }
+    }
+    return @($warnings)
+}
+
+function Stop-ApplicationProcesses {
+    param(
+        [string[]]$ProcessNames,
+        [scriptblock]$StopProcessAction = { param($Name) Stop-Process -Name $Name -Force -ErrorAction Stop }
+    )
+
+    $stopped = @()
+    $failed = @()
+    $messages = @()
+    foreach ($processName in @($ProcessNames | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        try {
+            & $StopProcessAction $processName
+            $stopped += $processName
+        } catch {
+            $failed += $processName
+            $messages += ("无法关闭 {0}: {1}" -f $processName, $_.Exception.Message)
+        }
+    }
+    return [pscustomobject]@{
+        Stopped  = @($stopped)
+        Failed   = @($failed)
+        Messages = @($messages)
+    }
+}
+
+function Get-RegularModeProcessesToClose {
+    param([object[]]$Warnings)
+
+    return @($Warnings |
+        Where-Object { $_.Item.Name -in @('Chrome 缓存', 'Edge 缓存') } |
+        ForEach-Object { $_.ProcessNames } |
+        Select-Object -Unique)
+}
+
+function Get-SystemDriveSpace {
+    param(
+        [string]$SystemDrive = $env:SystemDrive,
+        [scriptblock]$DriveProvider = { param($Name) Get-PSDrive -Name $Name -ErrorAction Stop }
+    )
+
+    if ([string]::IsNullOrWhiteSpace($SystemDrive)) {
+        return $null
+    }
+    $driveName = $SystemDrive.Trim().TrimEnd('\', ':')
+    try {
+        $drive = & $DriveProvider $driveName
+        return [pscustomobject]@{
+            Name = $driveName
+            Free = [Int64]$drive.Free
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Write-SelectedItemsPreview {
+    param([object[]]$Items, [string]$Title)
+
+    $totalMB = [math]::Round((($Items | Measure-Object -Property MB -Sum).Sum), 1)
+    Write-Host $Title
+    foreach ($item in $Items) {
+        Write-Host (" - {0}: {1:N1} MB" -f $item.Name, $item.MB)
+    }
+    Write-Host ("预计合计: {0:N1} MB" -f $totalMB)
+}
+
 function New-Stats {
     param(
         [Int64]$Bytes,
@@ -62,6 +161,55 @@ function New-Stats {
         Count = $Count
         Note  = $Note
     }
+}
+
+function New-CleanupResult {
+    param(
+        [Int64]$Bytes = 0,
+        [Int64]$Succeeded = 0,
+        [Int64]$Skipped = 0,
+        [Int64]$Failed = 0,
+        [string[]]$Messages = @()
+    )
+
+    return [pscustomobject]@{
+        Bytes     = $Bytes
+        Succeeded = $Succeeded
+        Skipped   = $Skipped
+        Failed    = $Failed
+        Messages  = @($Messages | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+}
+
+function Add-CleanupResult {
+    param(
+        [object]$Target,
+        [object]$Source
+    )
+
+    if ($null -eq $Source) {
+        return $Target
+    }
+    $Target.Bytes += [Int64]$Source.Bytes
+    $Target.Succeeded += [Int64]$Source.Succeeded
+    $Target.Skipped += [Int64]$Source.Skipped
+    $Target.Failed += [Int64]$Source.Failed
+    $Target.Messages += @($Source.Messages)
+    return $Target
+}
+
+function Get-ItemSize {
+    param([object]$Item)
+
+    if (-not $Item.PSIsContainer) {
+        return [Int64]$Item.Length
+    }
+
+    [Int64]$bytes = 0
+    Get-ChildItem -LiteralPath $Item.FullName -Force -Recurse -File -ErrorAction Stop | ForEach-Object {
+        $bytes += $_.Length
+    }
+    return $bytes
 }
 
 function Get-DirectoryStats {
@@ -107,28 +255,75 @@ function Get-FilePatternStats {
 function Remove-DirectoryContents {
     param([string[]]$Paths)
 
+    $result = New-CleanupResult
     foreach ($path in (Normalize-Paths -Paths $Paths)) {
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Host "  跳过，不存在: $path"
+            $result.Skipped++
+            $result.Messages += "不存在: $path"
             continue
         }
 
         Write-Host "  清理: $path"
-        Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            $children = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
+        } catch {
+            $result.Failed++
+            $result.Messages += ("无法枚举: {0} ({1})" -f $path, $_.Exception.Message)
+            continue
+        }
+        if ($children.Count -eq 0) {
+            $result.Skipped++
+            $result.Messages += "没有可删除内容: $path"
+            continue
+        }
+        foreach ($child in $children) {
+            $item = $child
+            try {
+                $itemBytes = Get-ItemSize -Item $item
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+                $result.Succeeded++
+                $result.Bytes += $itemBytes
+            } catch {
+                $result.Failed++
+                $result.Messages += ("删除失败: {0} ({1})" -f $item.FullName, $_.Exception.Message)
+            }
         }
     }
+    return $result
 }
 
 function Remove-FilePatterns {
     param([string[]]$Patterns)
 
+    $result = New-CleanupResult
     foreach ($pattern in (Normalize-Paths -Paths $Patterns)) {
-        Get-ChildItem -Path $pattern -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host "  删除: $($_.FullName)"
-            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        try {
+            $files = @(Get-ChildItem -Path $pattern -Force -File -ErrorAction Stop)
+        } catch {
+            $result.Failed++
+            $result.Messages += ("无法枚举: {0} ({1})" -f $pattern, $_.Exception.Message)
+            continue
+        }
+        if ($files.Count -eq 0) {
+            $result.Skipped++
+            $result.Messages += "没有匹配文件: $pattern"
+            continue
+        }
+        foreach ($file in $files) {
+            Write-Host "  删除: $($file.FullName)"
+            $item = $file
+            try {
+                Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+                $result.Succeeded++
+                $result.Bytes += $item.Length
+            } catch {
+                $result.Failed++
+                $result.Messages += ("删除失败: {0} ({1})" -f $item.FullName, $_.Exception.Message)
+            }
         }
     }
+    return $result
 }
 
 function Get-ChromiumCachePaths {
@@ -216,16 +411,19 @@ function Get-FirefoxCachePaths {
 
 function Get-WebView2CachePaths {
     $paths = @()
-    $roots = @($env:LOCALAPPDATA, $env:TEMP)
+    # Deliberately use only known WebView2 roots.  Recursing all of LocalAppData
+    # or TEMP is expensive and can inspect unrelated application data.
+    $roots = @(
+        "$env:LOCALAPPDATA\Microsoft\EdgeWebView\User Data",
+        "$env:LOCALAPPDATA\Microsoft\Teams\EBWebView",
+        "$env:APPDATA\Microsoft\Teams\EBWebView"
+    )
 
     foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root)) {
             continue
         }
-
-        Get-ChildItem -LiteralPath $root -Directory -Force -Recurse -Filter EBWebView -ErrorAction SilentlyContinue | ForEach-Object {
-            $paths += Get-ChromiumCachePaths -UserDataRoot $_.FullName
-        }
+        $paths += Get-ChromiumCachePaths -UserDataRoot $root
     }
 
     return Normalize-Paths -Paths $paths
@@ -331,34 +529,96 @@ function Get-RecycleBinPaths {
 
 function Clean-RecycleBinSafe {
     Write-Host "  清空回收站"
-    Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+    try {
+        Clear-RecycleBin -Force -ErrorAction Stop
+        return New-CleanupResult -Succeeded 1 -Messages @('回收站已请求清空；Windows 不提供可靠的实际释放字节数。')
+    } catch {
+        return New-CleanupResult -Failed 1 -Messages @("清空回收站失败: $($_.Exception.Message)")
+    }
+}
+
+function Invoke-ServiceProtectedCleanup {
+    param(
+        [string[]]$ServiceNames,
+        [scriptblock]$CleanupAction,
+        [scriptblock]$GetServiceState = { param($Name) Get-Service -Name $Name -ErrorAction Stop },
+        [scriptblock]$StopServiceAction = { param($Name) Stop-Service -Name $Name -Force -ErrorAction Stop },
+        [scriptblock]$StartServiceAction = { param($Name) Start-Service -Name $Name -ErrorAction Stop }
+    )
+
+    $stoppedByUs = @()
+    $result = $null
+    try {
+        foreach ($serviceName in $ServiceNames) {
+            try {
+                $service = & $GetServiceState $serviceName
+            } catch {
+                $result = New-CleanupResult -Skipped 1 -Failed 1 -Messages @("无法读取服务 $serviceName 状态，已跳过缓存删除: $($_.Exception.Message)")
+                break
+            }
+            if ($null -eq $service) {
+                $result = New-CleanupResult -Skipped 1 -Failed 1 -Messages @("无法读取服务 $serviceName 状态，已跳过缓存删除。")
+                break
+            }
+            if ([string]$service.Status -ne 'Running') {
+                continue
+            }
+
+            Write-Host "  停止服务: $serviceName"
+            try {
+                & $StopServiceAction $serviceName
+                $stoppedByUs += $serviceName
+            } catch {
+                $result = New-CleanupResult -Skipped 1 -Failed 1 -Messages @("无法停止服务 $serviceName，已跳过缓存删除: $($_.Exception.Message)")
+                break
+            }
+        }
+
+        if ($null -eq $result) {
+            try {
+                $result = & $CleanupAction
+                if ($null -eq $result) {
+                    $result = New-CleanupResult -Failed 1 -Messages @('清理操作未返回结果。')
+                }
+            } catch {
+                $result = New-CleanupResult -Failed 1 -Messages @("清理操作失败: $($_.Exception.Message)")
+            }
+        }
+    } finally {
+        [array]::Reverse($stoppedByUs)
+        foreach ($serviceName in $stoppedByUs) {
+            try {
+                Write-Host "  恢复原本运行的服务: $serviceName"
+                & $StartServiceAction $serviceName
+            } catch {
+                if ($null -eq $result) { $result = New-CleanupResult }
+                $result.Failed++
+                $result.Messages += "恢复服务 $serviceName 失败: $($_.Exception.Message)"
+            }
+        }
+    }
+    return $result
 }
 
 function Clean-WindowsUpdateDownloadCache {
-    Write-Host "  停止 Windows Update 相关服务"
-    Stop-Service -Name bits -Force -ErrorAction SilentlyContinue
-    Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue
-
-    Remove-DirectoryContents -Paths @("$env:WINDIR\SoftwareDistribution\Download")
-
-    Write-Host "  启动 Windows Update 相关服务"
-    Start-Service -Name wuauserv -ErrorAction SilentlyContinue
-    Start-Service -Name bits -ErrorAction SilentlyContinue
+    return Invoke-ServiceProtectedCleanup -ServiceNames @('bits', 'wuauserv') -CleanupAction {
+        Remove-DirectoryContents -Paths @("$env:WINDIR\SoftwareDistribution\Download")
+    }
 }
 
 function Clean-DeliveryOptimizationCache {
-    Write-Host "  停止 Delivery Optimization 服务"
-    Stop-Service -Name DoSvc -Force -ErrorAction SilentlyContinue
-
-    Remove-DirectoryContents -Paths (Get-DeliveryOptimizationPaths)
-
-    Write-Host "  启动 Delivery Optimization 服务"
-    Start-Service -Name DoSvc -ErrorAction SilentlyContinue
+    return Invoke-ServiceProtectedCleanup -ServiceNames @('DoSvc') -CleanupAction {
+        Remove-DirectoryContents -Paths (Get-DeliveryOptimizationPaths)
+    }
 }
 
 function Run-DismComponentCleanup {
     Write-Host "  运行 DISM 组件存储清理"
-    Dism.exe /Online /Cleanup-Image /StartComponentCleanup
+    $dismOutput = & Dism.exe /Online /Cleanup-Image /StartComponentCleanup
+    if ($LASTEXITCODE -eq 0) {
+        return New-CleanupResult -Succeeded 1 -Messages @('DISM 组件存储清理已完成；实际释放空间由 DISM 输出。')
+    }
+    return New-CleanupResult -Failed 1 -Messages @("DISM 退出码: $LASTEXITCODE")
 }
 
 $isAdmin = Test-IsAdmin
@@ -518,7 +778,7 @@ $categories = @(
         Name = 'WebView2 缓存'
         Admin = $false
         Purpose = '使用 Edge WebView2 的桌面应用保存的网页、脚本、GPU 和 Service Worker 缓存。'
-        Detail = 'AppData/Temp 下常见 EBWebView 缓存；不删登录数据库。扫描可能稍慢。'
+        Detail = '仅检查已知的 EdgeWebView 和 Teams EBWebView 根目录；不删登录数据库，不递归深扫整个 AppData/TEMP。'
         Impact = 'Teams、钉钉、微信小程序、部分启动器等内嵌网页首次加载可能变慢。'
         Scan = { Get-DirectoryStats -Paths (Get-WebView2CachePaths) }
         Clean = { Remove-DirectoryContents -Paths (Get-WebView2CachePaths) }
@@ -553,8 +813,9 @@ $categories = @(
             New-Stats -Bytes ($dirStats.Bytes + $fileStats.Bytes) -Count ($dirStats.Count + $fileStats.Count) -Note '系统 dump 文件'
         }
         Clean = {
-            Remove-DirectoryContents -Paths (Get-SystemDumpPaths)
-            Remove-FilePatterns -Patterns $systemDumpFilePatterns
+            $result = Remove-DirectoryContents -Paths (Get-SystemDumpPaths)
+            $result = Add-CleanupResult -Target $result -Source (Remove-FilePatterns -Patterns $systemDumpFilePatterns)
+            return $result
         }
     },
     [pscustomobject]@{
@@ -586,29 +847,155 @@ $categories = @(
     }
 )
 
-$quickCategoryIds = @(1..17)
-for ($index = 0; $index -lt $categories.Count; $index++) {
-    $categories[$index] | Add-Member -NotePropertyName Quick -NotePropertyValue ($quickCategoryIds -contains ($index + 1))
+$categoryPolicies = @{
+    '用户临时目录'             = @{ Risk = 'Medium'; Quick = $false; Preset = 'Regular'; Type = 'TemporaryFiles'; RequiresServiceStop = $false }
+    'Windows 临时目录'          = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'TemporaryFiles'; RequiresServiceStop = $false }
+    '用户错误报告'             = @{ Risk = 'Medium'; Quick = $false; Preset = 'Regular'; Type = 'DiagnosticData'; RequiresServiceStop = $false }
+    '系统错误报告'             = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'DiagnosticData'; RequiresServiceStop = $false }
+    '缩略图/图标缓存'          = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    '回收站'                   = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'RecoverableUserData'; RequiresServiceStop = $false }
+    'Chrome 缓存'              = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    'Edge 缓存'                = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    'Windows Update 下载缓存'  = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'ServiceCache'; RequiresServiceStop = $true }
+    '传递优化缓存'             = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'ServiceCache'; RequiresServiceStop = $true }
+    'DirectX/GPU 缓存'         = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    'INetCache'                = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    '其他 Chromium 缓存'       = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    'Firefox 缓存'             = @{ Risk = 'Low';    Quick = $true;  Preset = 'Safe';    Type = 'RebuildableCache'; RequiresServiceStop = $false }
+    'WebView2 缓存'            = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'ApplicationCache'; RequiresServiceStop = $false }
+    'UWP 应用临时目录'         = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'ApplicationTemporaryFiles'; RequiresServiceStop = $false }
+    '应用崩溃转储'             = @{ Risk = 'Medium'; Quick = $false; Preset = 'Regular'; Type = 'DiagnosticData'; RequiresServiceStop = $false }
+    '系统转储/Minidump'        = @{ Risk = 'High';   Quick = $false; Preset = 'Custom';  Type = 'DiagnosticData'; RequiresServiceStop = $false }
+    '开发工具临时缓存'         = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'DeveloperTemporaryFiles'; RequiresServiceStop = $false }
+    'Windows Prefetch'         = @{ Risk = 'Medium'; Quick = $false; Preset = 'Custom';  Type = 'SystemPerformanceCache'; RequiresServiceStop = $false }
+    'DISM 组件存储清理'        = @{ Risk = 'High';   Quick = $false; Preset = 'Custom';  Type = 'ComponentStoreMaintenance'; RequiresServiceStop = $false }
+}
+
+foreach ($category in $categories) {
+    if (-not $categoryPolicies.ContainsKey($category.Name)) {
+        throw "缺少类别策略元数据: $($category.Name)"
+    }
+    $policy = $categoryPolicies[$category.Name]
+    $category | Add-Member -NotePropertyName Risk -NotePropertyValue $policy.Risk
+    $category | Add-Member -NotePropertyName Quick -NotePropertyValue $policy.Quick
+    $category | Add-Member -NotePropertyName Preset -NotePropertyValue $policy.Preset
+    $category | Add-Member -NotePropertyName CleanupType -NotePropertyValue $policy.Type
+    $category | Add-Member -NotePropertyName RequiresServiceStop -NotePropertyValue $policy.RequiresServiceStop
+}
+
+function Get-AvailableItems {
+    param([object[]]$Items, [bool]$IsAdmin)
+    return @($Items | Where-Object { -not $_.Admin -or $IsAdmin })
+}
+
+function Get-QuickItems {
+    param([object[]]$Items, [bool]$IsAdmin)
+    return @(Get-AvailableItems -Items $Items -IsAdmin $IsAdmin | Where-Object {
+        $_.Category.Quick -and $_.Category.Risk -eq 'Low' -and -not $_.Category.RequiresServiceStop
+    })
+}
+
+function Get-RegularItems {
+    param([object[]]$Items, [bool]$IsAdmin)
+    return @(Get-AvailableItems -Items $Items -IsAdmin $IsAdmin | Where-Object {
+        $_.Category.Preset -in @('Safe', 'Regular')
+    })
 }
 
 if ($env:CLEANER_SELF_TEST -eq '1') {
-    $actualQuickIds = @()
-    for ($index = 0; $index -lt $categories.Count; $index++) {
-        if ($categories[$index].Quick) {
-            $actualQuickIds += ($index + 1)
-        }
+    function Assert-Condition {
+        param([bool]$Condition, [string]$Message)
+        if (-not $Condition) { throw $Message }
     }
-    if (($actualQuickIds -join ',') -ne ($quickCategoryIds -join ',')) {
+
+    $expectedQuickNames = @('缩略图/图标缓存', 'Chrome 缓存', 'Edge 缓存', 'DirectX/GPU 缓存', 'INetCache', '其他 Chromium 缓存', 'Firefox 缓存')
+    $actualQuickNames = @($categories | Where-Object { $_.Quick } | ForEach-Object { $_.Name })
+    if (($actualQuickNames -join '|') -ne ($expectedQuickNames -join '|')) {
         throw 'Quick cleanup category selection is incorrect.'
     }
+    Assert-Condition -Condition (@($categories | Where-Object { $_.Quick -and ($_.Admin -or $_.Risk -ne 'Low' -or $_.RequiresServiceStop) }).Count -eq 0) -Message 'Quick cleanup includes an unsafe category.'
 
     $testItems = @(1..6 | ForEach-Object { [pscustomobject]@{ Id = $_ } })
     $parsedIds = @((Get-SelectedItemsFromInput -Selection '1,3,5-6,99,invalid' -Items $testItems) | ForEach-Object { $_.Id })
     if (($parsedIds -join ',') -ne '1,3,5,6') {
         throw 'Custom selection parsing is incorrect.'
     }
+    Assert-Condition -Condition (@(Get-SelectedItemsFromInput -Selection '6-3,abc,-1' -Items $testItems).Count -eq 0) -Message 'Reverse or invalid ranges must not select items.'
 
-    Write-Host 'Quick cleanup v2 self test OK'
+    $permissionItems = @(
+        [pscustomobject]@{ Id = 1; Admin = $false; Category = [pscustomobject]@{ Quick = $true; Risk = 'Low'; RequiresServiceStop = $false } },
+        [pscustomobject]@{ Id = 2; Admin = $true; Category = [pscustomobject]@{ Quick = $true; Risk = 'Low'; RequiresServiceStop = $false } }
+    )
+    Assert-Condition -Condition (@(Get-AvailableItems -Items $permissionItems -IsAdmin $false).Count -eq 1) -Message 'Non-admin filter is incorrect.'
+    Assert-Condition -Condition (@(Get-QuickItems -Items $permissionItems -IsAdmin $false).Count -eq 1) -Message 'Quick-mode admin filter is incorrect.'
+
+    $presetItems = @(
+        [pscustomobject]@{ Id = 1; Admin = $false; Category = [pscustomobject]@{ Preset = 'Safe' } },
+        [pscustomobject]@{ Id = 2; Admin = $false; Category = [pscustomobject]@{ Preset = 'Regular' } },
+        [pscustomobject]@{ Id = 3; Admin = $false; Category = [pscustomobject]@{ Preset = 'Custom' } },
+        [pscustomobject]@{ Id = 4; Admin = $true;  Category = [pscustomobject]@{ Preset = 'Regular' } }
+    )
+    Assert-Condition -Condition ((@(Get-RegularItems -Items $presetItems -IsAdmin $false).Id -join ',') -eq '1,2') -Message 'Regular-mode selection is incorrect.'
+
+    $processItems = @(
+        [pscustomobject]@{ Name = 'Chrome 缓存' },
+        [pscustomobject]@{ Name = 'Firefox 缓存' }
+    )
+    $processWarnings = @(Get-RunningApplicationWarnings -Items $processItems -CategoryProcessNames @{ 'Chrome 缓存' = @('chrome'); 'Firefox 缓存' = @('firefox') } -ProcessProvider {
+        param($name) if ($name -eq 'chrome') { [pscustomobject]@{ Id = 1 } }
+    })
+    Assert-Condition -Condition ($processWarnings.Count -eq 1 -and $processWarnings[0].Item.Name -eq 'Chrome 缓存') -Message 'Running application detection is incorrect.'
+
+    $stopTrace = [pscustomobject]@{ Names = New-Object System.Collections.ArrayList }
+    $stopResult = Stop-ApplicationProcesses -ProcessNames @('chrome', 'firefox', 'chrome') -StopProcessAction {
+        param($name)
+        if ($name -eq 'firefox') { throw 'simulated stop failure' }
+        [void]$stopTrace.Names.Add($name)
+    }
+    Assert-Condition -Condition (($stopTrace.Names -join ',') -eq 'chrome' -and ($stopResult.Failed -join ',') -eq 'firefox') -Message 'Application close handling is incorrect.'
+
+    $regularCloseNames = @(Get-RegularModeProcessesToClose -Warnings @(
+        [pscustomobject]@{ Item = [pscustomobject]@{ Name = 'Chrome 缓存' }; ProcessNames = @('chrome') },
+        [pscustomobject]@{ Item = [pscustomobject]@{ Name = 'Firefox 缓存' }; ProcessNames = @('firefox') },
+        [pscustomobject]@{ Item = [pscustomobject]@{ Name = 'Edge 缓存' }; ProcessNames = @('msedge') }
+    ))
+    Assert-Condition -Condition (($regularCloseNames -join ',') -eq 'chrome,msedge') -Message 'Regular-mode browser close selection is incorrect.'
+
+    $systemDrive = Get-SystemDriveSpace -SystemDrive 'C:' -DriveProvider { param($name) [pscustomobject]@{ Free = 123456 } }
+    Assert-Condition -Condition ($systemDrive.Name -eq 'C' -and $systemDrive.Free -eq 123456) -Message 'System-drive space lookup is incorrect.'
+
+    $states = @{ bits = 'Running'; wuauserv = 'Stopped' }
+    $trace = [pscustomobject]@{ Stops = New-Object System.Collections.ArrayList; Starts = New-Object System.Collections.ArrayList; CleanCalled = $false }
+    $serviceResult = Invoke-ServiceProtectedCleanup -ServiceNames @('bits', 'wuauserv') -GetServiceState {
+        param($name) [pscustomobject]@{ Status = $states[$name] }
+    } -StopServiceAction {
+        param($name) [void]$trace.Stops.Add($name); $states[$name] = 'Stopped'
+    } -StartServiceAction {
+        param($name) [void]$trace.Starts.Add($name); $states[$name] = 'Running'
+    } -CleanupAction {
+        $trace.CleanCalled = $true; New-CleanupResult -Bytes 42 -Succeeded 2 -Skipped 1
+    }
+    Assert-Condition -Condition (($trace.Stops -join ',') -eq 'bits') -Message 'Only originally running services should be stopped.'
+    Assert-Condition -Condition (($trace.Starts -join ',') -eq 'bits') -Message 'Only originally running services should be restored.'
+    Assert-Condition -Condition ($trace.CleanCalled -and $serviceResult.Bytes -eq 42 -and $serviceResult.Succeeded -eq 2 -and $serviceResult.Skipped -eq 1) -Message 'Cleanup result statistics are incorrect.'
+
+    $summaryResult = Add-CleanupResult -Target (New-CleanupResult -Bytes 8 -Succeeded 1 -Skipped 1) -Source (New-CleanupResult -Bytes 34 -Succeeded 2 -Failed 1)
+    Assert-Condition -Condition ($summaryResult.Bytes -eq 42 -and $summaryResult.Succeeded -eq 3 -and $summaryResult.Skipped -eq 1 -and $summaryResult.Failed -eq 1) -Message 'Cleanup result aggregation is incorrect.'
+
+    $states = @{ bits = 'Running'; wuauserv = 'Running' }
+    $trace = [pscustomobject]@{ Stops = New-Object System.Collections.ArrayList; Starts = New-Object System.Collections.ArrayList; CleanCalled = $false }
+    $failedServiceResult = Invoke-ServiceProtectedCleanup -ServiceNames @('bits', 'wuauserv') -GetServiceState {
+        param($name) [pscustomobject]@{ Status = $states[$name] }
+    } -StopServiceAction {
+        param($name) [void]$trace.Stops.Add($name); if ($name -eq 'wuauserv') { throw 'simulated stop failure' }; $states[$name] = 'Stopped'
+    } -StartServiceAction {
+        param($name) [void]$trace.Starts.Add($name); $states[$name] = 'Running'
+    } -CleanupAction {
+        $trace.CleanCalled = $true; New-CleanupResult -Succeeded 1
+    }
+    Assert-Condition -Condition ((-not $trace.CleanCalled) -and $failedServiceResult.Failed -gt 0 -and $failedServiceResult.Skipped -gt 0 -and ($trace.Starts -join ',') -eq 'bits') -Message 'A service-stop failure must skip deletion and restore prior services.'
+
+    Write-Host 'Quick cleanup v3 self test OK'
     return
 }
 
@@ -625,8 +1012,8 @@ if ($isAdmin) {
 }
 Write-Host ''
 Write-Host '说明: 本脚本不清理文档、下载、桌面、浏览器 Cookie、密码和历史记录。'
-Write-Host '      默认进入快速清理：扫描后一次确认即可执行低风险项目。'
-Write-Host '      输入 m 可进入自定义模式，按编号选择项目；之后仍需最终确认。'
+Write-Host '      安全模式只清理可重建缓存；常规模式会额外清理当前用户的临时文件和错误报告。'
+Write-Host '      高级自定义模式可选择回收站、更新缓存、DISM 等项目；之后仍需最终确认。'
 Write-Host ''
 Write-Host '开始扫描可清理项目，文件多时可能需要一会儿...'
 Write-Host ''
@@ -656,6 +1043,8 @@ foreach ($category in $categories) {
         Detail   = $category.Detail
         Impact   = $category.Impact
         Admin    = $category.Admin
+        Risk     = $category.Risk
+        Quick    = $category.Quick
     }
     $id++
 }
@@ -677,15 +1066,24 @@ Write-Host '------------------------------------------------------------'
 Write-Host ''
 
 $selected = @()
-$quickItems = @($results | Where-Object { $_.Category.Quick -and (-not $_.Admin -or $isAdmin) })
-$quickTotalMB = [math]::Round((($quickItems | Measure-Object -Property MB -Sum).Sum), 1)
+$isAdvancedCustom = $false
+$isRegularMode = $false
+$quickItems = @(Get-QuickItems -Items $results -IsAdmin $isAdmin)
+$regularItems = @(Get-RegularItems -Items $results -IsAdmin $isAdmin)
 
-Write-Host ("快速清理默认包含 {0} 项，预计释放 {1:N1} MB。" -f $quickItems.Count, $quickTotalMB)
-$mode = Read-Host '输入 y 开始快速清理；输入 m 进入自定义模式；直接回车退出'
-if ($mode -match '^(y|Y|yes|YES|是|1)$') {
+Write-Host ("1. 日常清理：{0} 项低风险缓存，预计 {1:N1} MB" -f $quickItems.Count, (($quickItems | Measure-Object -Property MB -Sum).Sum))
+Write-Host ("2. 常规清理：{0} 项（日常 + 用户临时文件/错误报告），预计 {1:N1} MB" -f $regularItems.Count, (($regularItems | Measure-Object -Property MB -Sum).Sum))
+Write-Host '3. 高级自定义：手动选择回收站、更新缓存、DISM 等项目'
+$mode = Read-Host '输入 1 立即日常清理；输入 2 立即常规清理；输入 3 进入高级自定义；直接回车退出'
+if ($mode -eq '1') {
     $selected = $quickItems
-} elseif ($mode -match '^(m|M)$') {
-    $availableItems = @($results | Where-Object { -not $_.Admin -or $isAdmin })
+} elseif ($mode -eq '2') {
+    $isRegularMode = $true
+    $selected = $regularItems
+} elseif ($mode -eq '3') {
+    $isAdvancedCustom = $true
+    $availableItems = @(Get-AvailableItems -Items $results -IsAdmin $isAdmin)
+    Write-Host '高级自定义模式：回收站、更新缓存、DISM 等项目仅在这里可选。'
     Write-Host '输入要清理的编号，支持逗号和范围，例如: 1,3,5-8。'
     $customInput = Read-Host '编号'
     $selected = @(Get-SelectedItemsFromInput -Selection $customInput -Items $availableItems)
@@ -697,32 +1095,115 @@ if ($selected.Count -eq 0) {
     return
 }
 
-$totalMB = [math]::Round((($selected | Measure-Object -Property MB -Sum).Sum), 1)
 Write-Host ''
-Write-Host '将要清理以下项目:'
-foreach ($item in $selected) {
-    Write-Host (" - {0}: {1:N1} MB / {2:N0} 项" -f $item.Name, $item.MB, $item.Count)
+$applicationCacheProcesses = @{
+    'Chrome 缓存'        = @('chrome')
+    'Edge 缓存'          = @('msedge')
+    'Firefox 缓存'       = @('firefox')
+    '其他 Chromium 缓存' = @('brave', 'vivaldi', 'opera', 'chromium', '360chrome', 'centbrowser')
+    'WebView2 缓存'      = @('ms-teams', 'teams')
 }
-Write-Host ("预计合计: {0:N1} MB" -f $totalMB)
-Write-Host ''
+$runningWarnings = @(Get-RunningApplicationWarnings -Items $selected -CategoryProcessNames $applicationCacheProcesses)
+if ($runningWarnings.Count -gt 0) {
+    if (-not $isAdvancedCustom) {
+        if ($isRegularMode) {
+            $processNamesToClose = @(Get-RegularModeProcessesToClose -Warnings $runningWarnings)
+            if ($processNamesToClose.Count -gt 0) {
+                Write-Host ("常规清理正在关闭 Chrome/Edge: {0}" -f ($processNamesToClose -join ', '))
+                $closeResult = Stop-ApplicationProcesses -ProcessNames $processNamesToClose
+                if ($closeResult.Stopped.Count -gt 0) {
+                    Write-Host ("已请求关闭: {0}" -f ($closeResult.Stopped -join ', '))
+                }
+                foreach ($message in $closeResult.Messages) {
+                    Write-Host "提示: $message"
+                }
+                $runningWarnings = @(Get-RunningApplicationWarnings -Items $selected -CategoryProcessNames $applicationCacheProcesses)
+            }
+        }
+        $occupiedNames = @($runningWarnings | ForEach-Object { $_.Item.Name })
+        if ($occupiedNames.Count -gt 0) {
+            $selected = @($selected | Where-Object { $occupiedNames -notcontains $_.Name })
+            Write-Host ("已自动跳过仍在运行应用的缓存: {0}" -f ($occupiedNames -join '、'))
+        }
+    } else {
+        Write-Host '检测到以下相关应用正在运行，关闭后可清理得更完整:'
+        foreach ($warning in $runningWarnings) {
+            Write-Host (" - {0}: {1}" -f $warning.Item.Name, ($warning.ProcessNames -join ', '))
+        }
+        $occupiedChoice = Read-Host '输入 s 跳过；输入 c 继续；输入 q 强制关闭相关应用后继续（未保存内容会丢失）；直接回车取消'
+        if ($occupiedChoice -match '^(s|S|skip|SKIP)$') {
+            $occupiedNames = @($runningWarnings | ForEach-Object { $_.Item.Name })
+            $selected = @($selected | Where-Object { $occupiedNames -notcontains $_.Name })
+            Write-Host '已跳过正在运行应用对应的缓存项目。'
+        } elseif ($occupiedChoice -match '^(q|Q|quit|QUIT)$') {
+            $processNamesToClose = @($runningWarnings | ForEach-Object { $_.ProcessNames } | Select-Object -Unique)
+            Write-Host ("将强制关闭以下进程: {0}" -f ($processNamesToClose -join ', '))
+            $closeResult = Stop-ApplicationProcesses -ProcessNames $processNamesToClose
+            if ($closeResult.Stopped.Count -gt 0) {
+                Write-Host ("已请求关闭: {0}" -f ($closeResult.Stopped -join ', '))
+            }
+            foreach ($message in $closeResult.Messages) {
+                Write-Host "提示: $message"
+            }
+        } elseif ($occupiedChoice -notmatch '^(c|C|continue|CONTINUE)$') {
+            Write-Host '已取消。'
+            return
+        }
+    }
+}
 
-$finalAnswer = Read-Host '最后确认执行清理? 输入 y 确认，直接回车取消'
-if ($finalAnswer -notmatch '^(y|Y|yes|YES|是|1)$') {
-    Write-Host '已取消。'
+if ($selected.Count -eq 0) {
+    Write-Host '没有剩余可清理项目，已退出。'
     return
 }
 
-Write-Host ''
-Write-Host '开始清理...'
-foreach ($item in $selected) {
+if ($isAdvancedCustom) {
+    Write-SelectedItemsPreview -Items $selected -Title '将要清理以下项目:'
     Write-Host ''
-    Write-Host (">>> {0}" -f $item.Name)
-    try {
-        & $item.Category.Clean
-    } catch {
-        Write-Host ("  清理失败: {0}" -f $_.Exception.Message)
+    $finalAnswer = Read-Host '最后确认执行清理? 输入 y 确认，直接回车取消'
+    if ($finalAnswer -notmatch '^(y|Y|yes|YES|是|1)$') {
+        Write-Host '已取消。'
+        return
     }
 }
 
 Write-Host ''
-Write-Host '清理完成。建议关闭并重新打开相关应用，让缓存重新生成。'
+Write-Host '开始清理...'
+$systemDriveBefore = Get-SystemDriveSpace
+$allCleanup = New-CleanupResult
+$categoryResults = @()
+foreach ($item in $selected) {
+    Write-Host ''
+    Write-Host (">>> {0}" -f $item.Name)
+    try {
+        $cleanupResult = & $item.Category.Clean
+        if ($null -eq $cleanupResult -or $cleanupResult -is [array]) {
+            $cleanupResult = New-CleanupResult -Failed 1 -Messages @('清理操作没有返回有效的结果统计。')
+        }
+    } catch {
+        $cleanupResult = New-CleanupResult -Failed 1 -Messages @("清理失败: $($_.Exception.Message)")
+    }
+    $allCleanup = Add-CleanupResult -Target $allCleanup -Source $cleanupResult
+    $categoryResults += [pscustomobject]@{ Name = $item.Name; Result = $cleanupResult }
+    Write-Host ("  实际释放: {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($cleanupResult.Bytes / 1MB), $cleanupResult.Succeeded, $cleanupResult.Skipped, $cleanupResult.Failed)
+    foreach ($message in @($cleanupResult.Messages | Select-Object -First 3)) {
+        Write-Host "  提示: $message"
+    }
+}
+
+Write-Host ''
+Write-Host ("清理汇总: 实际释放 {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($allCleanup.Bytes / 1MB), $allCleanup.Succeeded, $allCleanup.Skipped, $allCleanup.Failed)
+$systemDriveAfter = Get-SystemDriveSpace
+if ($null -ne $systemDriveBefore -and $null -ne $systemDriveAfter -and $systemDriveBefore.Name -eq $systemDriveAfter.Name) {
+    $freeDelta = $systemDriveAfter.Free - $systemDriveBefore.Free
+    Write-Host ("{0} 盘可用空间: {1:N2} GB -> {2:N2} GB（变化 {3:+0.00;-0.00;0.00} GB）" -f $systemDriveAfter.Name, ($systemDriveBefore.Free / 1GB), ($systemDriveAfter.Free / 1GB), ($freeDelta / 1GB))
+} else {
+    Write-Host '未能读取系统盘可用空间，已跳过磁盘空间对比。'
+}
+if ($allCleanup.Failed -gt 0 -and $allCleanup.Succeeded -eq 0) {
+    Write-Host '没有项目成功清理。请查看上方失败摘要，关闭占用程序或以管理员身份重试。'
+} elseif ($allCleanup.Failed -gt 0) {
+    Write-Host '清理已结束，但部分项目失败；请查看上方失败摘要。'
+} else {
+    Write-Host '清理完成。建议关闭并重新打开相关应用，让缓存重新生成。'
+}

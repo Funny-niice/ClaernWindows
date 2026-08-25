@@ -11,7 +11,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Self-test process failed with exit code: $LASTEXITCODE"
     }
-    if ($output -notcontains 'Quick cleanup v2 self test OK') {
+    if ($output -notcontains 'Quick cleanup v3 self test OK') {
         throw "Quick-cleanup self-test did not pass. Output: $($output -join '; ')"
     }
     Write-Host 'PASS: quick-cleanup self-test'
