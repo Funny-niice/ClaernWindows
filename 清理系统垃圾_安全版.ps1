@@ -198,27 +198,94 @@ function Add-CleanupResult {
     return $Target
 }
 
-function Get-ItemSize {
-    param([object]$Item)
+function Assert-SafeCleanupPath {
+    param([string]$Path)
 
-    if (-not $Item.PSIsContainer) {
-        return [Int64]$Item.Length
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^[A-Za-z]:\\' -or $Path -match '[*?]') {
+        throw "拒绝非本地绝对路径: $Path"
     }
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($fullPath -eq [IO.Path]::GetPathRoot($fullPath).TrimEnd('\')) { throw "拒绝磁盘根目录: $Path" }
+    $protected = @($env:USERPROFILE, $env:WINDIR, $env:LOCALAPPDATA, $env:APPDATA, $env:PROGRAMDATA,
+        [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'),
+        [Environment]::GetFolderPath('MyPictures'), [Environment]::GetFolderPath('MyMusic'),
+        [Environment]::GetFolderPath('MyVideos'))
+    if ($env:USERPROFILE) { $protected += Join-Path $env:USERPROFILE 'Downloads' }
+    foreach ($entry in $protected) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        $entry = [IO.Path]::GetFullPath($entry).TrimEnd('\')
+        if ($entry.Equals($fullPath, [StringComparison]::OrdinalIgnoreCase) -or
+            $entry.StartsWith($fullPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "拒绝受保护目录或其父目录: $Path"
+        }
+    }
+    foreach ($folder in @('Desktop', 'MyDocuments', 'MyPictures', 'MyMusic', 'MyVideos')) {
+        $entry = [Environment]::GetFolderPath($folder)
+        if ($entry -and $fullPath.StartsWith($entry.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "拒绝个人文件目录中的内容: $Path"
+        }
+    }
+    if ($env:USERPROFILE -and $fullPath.StartsWith((Join-Path $env:USERPROFILE 'Downloads') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "拒绝下载目录中的内容: $Path"
+    }
+    $cursor = $fullPath
+    while ($cursor) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "拒绝目录或文件链接: $cursor" }
+        }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
+    }
+}
 
-    [Int64]$bytes = 0
-    Get-ChildItem -LiteralPath $Item.FullName -Force -Recurse -File -ErrorAction Stop | ForEach-Object {
-        $bytes += $_.Length
+function Assert-SafeUserTempPath {
+    param([string]$Path)
+
+    Assert-SafeCleanupPath -Path $Path
+    $fullPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName.TrimEnd('\')
+    $allowed = @(
+        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'),
+        (Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp')
+    )
+    foreach ($entry in $allowed) {
+        if ($fullPath.Equals($entry.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return }
     }
-    return $bytes
+    throw "临时目录不是标准 Windows 临时路径，已跳过: $Path"
+}
+
+function Remove-CleanupItem {
+    param([object]$Item, [object]$Result)
+
+    try {
+        Assert-SafeCleanupPath -Path $Item.FullName
+        if ($Item.PSIsContainer) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $Item.FullName -Force -ErrorAction Stop)) {
+                Remove-CleanupItem -Item $child -Result $Result
+            }
+            # Do not use recursive deletion: each child needs its own boundary check and result.
+            [IO.Directory]::Delete($Item.FullName, $false)
+        } else {
+            $length = [Int64]$Item.Length
+            Remove-Item -LiteralPath $Item.FullName -Force -ErrorAction Stop
+            $Result.Bytes += $length
+            $Result.Succeeded++
+        }
+    } catch {
+        $Result.Failed++
+        $Result.Messages += ("删除失败: {0} ({1})" -f $Item.FullName, $_.Exception.Message)
+    }
 }
 
 function Get-DirectoryStats {
-    param([string[]]$Paths)
+    param([string[]]$Paths, [switch]$UserTemp)
     [Int64]$bytes = 0
     [Int64]$count = 0
     [Int64]$existing = 0
 
     foreach ($path in (Normalize-Paths -Paths $Paths)) {
+        if ($UserTemp) {
+            try { Assert-SafeUserTempPath -Path $path } catch { continue }
+        }
         if (-not (Test-Path -LiteralPath $path)) {
             continue
         }
@@ -253,10 +320,18 @@ function Get-FilePatternStats {
 }
 
 function Remove-DirectoryContents {
-    param([string[]]$Paths)
+    param([string[]]$Paths, [switch]$UserTemp)
 
     $result = New-CleanupResult
     foreach ($path in (Normalize-Paths -Paths $Paths)) {
+        try {
+            Assert-SafeCleanupPath -Path $path
+            if ($UserTemp) { Assert-SafeUserTempPath -Path $path }
+        } catch {
+            $result.Failed++
+            $result.Messages += $_.Exception.Message
+            continue
+        }
         if (-not (Test-Path -LiteralPath $path)) {
             Write-Host "  跳过，不存在: $path"
             $result.Skipped++
@@ -278,16 +353,7 @@ function Remove-DirectoryContents {
             continue
         }
         foreach ($child in $children) {
-            $item = $child
-            try {
-                $itemBytes = Get-ItemSize -Item $item
-                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
-                $result.Succeeded++
-                $result.Bytes += $itemBytes
-            } catch {
-                $result.Failed++
-                $result.Messages += ("删除失败: {0} ({1})" -f $item.FullName, $_.Exception.Message)
-            }
+            Remove-CleanupItem -Item $child -Result $result
         }
     }
     return $result
@@ -299,6 +365,13 @@ function Remove-FilePatterns {
     $result = New-CleanupResult
     foreach ($pattern in (Normalize-Paths -Paths $Patterns)) {
         try {
+            $parent = Split-Path -Parent $pattern
+            $windows = [Environment]::GetFolderPath('Windows').TrimEnd('\')
+            # System dump patterns intentionally enumerate Windows itself; deletion still checks each file.
+            if (-not ($parent.TrimEnd('\') -ieq $windows -and
+                (Split-Path -Leaf $pattern) -in @('MEMORY.DMP', '*.dmp'))) {
+                Assert-SafeCleanupPath -Path $parent
+            }
             $files = @(Get-ChildItem -Path $pattern -Force -File -ErrorAction Stop)
         } catch {
             $result.Failed++
@@ -312,15 +385,7 @@ function Remove-FilePatterns {
         }
         foreach ($file in $files) {
             Write-Host "  删除: $($file.FullName)"
-            $item = $file
-            try {
-                Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
-                $result.Succeeded++
-                $result.Bytes += $item.Length
-            } catch {
-                $result.Failed++
-                $result.Messages += ("删除失败: {0} ({1})" -f $item.FullName, $_.Exception.Message)
-            }
+            Remove-CleanupItem -Item $file -Result $result
         }
     }
     return $result
@@ -560,14 +625,22 @@ function Invoke-ServiceProtectedCleanup {
                 $result = New-CleanupResult -Skipped 1 -Failed 1 -Messages @("无法读取服务 $serviceName 状态，已跳过缓存删除。")
                 break
             }
-            if ([string]$service.Status -ne 'Running') {
+            if ([string]$service.Status -eq 'Stopped') {
                 continue
+            }
+            if ([string]$service.Status -ne 'Running') {
+                $result = New-CleanupResult -Skipped 1 -Failed 1 -Messages @("服务 $serviceName 状态为 $($service.Status)，已跳过缓存删除。")
+                break
             }
 
             Write-Host "  停止服务: $serviceName"
             try {
                 & $StopServiceAction $serviceName
                 $stoppedByUs += $serviceName
+                $service = & $GetServiceState $serviceName
+                if ($null -eq $service -or [string]$service.Status -ne 'Stopped') {
+                    throw "服务尚未确认停止: $serviceName"
+                }
             } catch {
                 $result = New-CleanupResult -Skipped 1 -Failed 1 -Messages @("无法停止服务 $serviceName，已跳过缓存删除: $($_.Exception.Message)")
                 break
@@ -654,8 +727,8 @@ $categories = @(
         Purpose = '应用安装、解压、编辑、更新时产生的临时中转文件。'
         Detail = 'TEMP / TMP。通常安全，正在使用的文件会自动跳过。'
         Impact = '一般无明显影响；少数应用下次启动或打开最近任务时会重新生成临时文件。'
-        Scan = { Get-DirectoryStats -Paths @($env:TEMP, $env:TMP) }
-        Clean = { Remove-DirectoryContents -Paths @($env:TEMP, $env:TMP) }
+        Scan = { Get-DirectoryStats -Paths @($env:TEMP, $env:TMP) -UserTemp }
+        Clean = { Remove-DirectoryContents -Paths @($env:TEMP, $env:TMP) -UserTemp }
     },
     [pscustomobject]@{
         Name = 'Windows 临时目录'
@@ -1068,6 +1141,7 @@ Write-Host ''
 $selected = @()
 $isAdvancedCustom = $false
 $isRegularMode = $false
+$pendingProcessNames = @()
 $quickItems = @(Get-QuickItems -Items $results -IsAdmin $isAdmin)
 $regularItems = @(Get-RegularItems -Items $results -IsAdmin $isAdmin)
 
@@ -1136,15 +1210,8 @@ if ($runningWarnings.Count -gt 0) {
             $selected = @($selected | Where-Object { $occupiedNames -notcontains $_.Name })
             Write-Host '已跳过正在运行应用对应的缓存项目。'
         } elseif ($occupiedChoice -match '^(q|Q|quit|QUIT)$') {
-            $processNamesToClose = @($runningWarnings | ForEach-Object { $_.ProcessNames } | Select-Object -Unique)
-            Write-Host ("将强制关闭以下进程: {0}" -f ($processNamesToClose -join ', '))
-            $closeResult = Stop-ApplicationProcesses -ProcessNames $processNamesToClose
-            if ($closeResult.Stopped.Count -gt 0) {
-                Write-Host ("已请求关闭: {0}" -f ($closeResult.Stopped -join ', '))
-            }
-            foreach ($message in $closeResult.Messages) {
-                Write-Host "提示: $message"
-            }
+            $pendingProcessNames = @($runningWarnings | ForEach-Object { $_.ProcessNames } | Select-Object -Unique)
+            Write-Host ("最终确认后将强制关闭以下进程: {0}" -f ($pendingProcessNames -join ', '))
         } elseif ($occupiedChoice -notmatch '^(c|C|continue|CONTINUE)$') {
             Write-Host '已取消。'
             return
@@ -1167,11 +1234,15 @@ if ($isAdvancedCustom) {
     }
 }
 
+if ($pendingProcessNames.Count -gt 0) {
+    $closeResult = Stop-ApplicationProcesses -ProcessNames $pendingProcessNames
+    foreach ($message in $closeResult.Messages) { Write-Host "提示: $message" }
+}
+
 Write-Host ''
 Write-Host '开始清理...'
 $systemDriveBefore = Get-SystemDriveSpace
 $allCleanup = New-CleanupResult
-$categoryResults = @()
 foreach ($item in $selected) {
     Write-Host ''
     Write-Host (">>> {0}" -f $item.Name)
@@ -1184,15 +1255,14 @@ foreach ($item in $selected) {
         $cleanupResult = New-CleanupResult -Failed 1 -Messages @("清理失败: $($_.Exception.Message)")
     }
     $allCleanup = Add-CleanupResult -Target $allCleanup -Source $cleanupResult
-    $categoryResults += [pscustomobject]@{ Name = $item.Name; Result = $cleanupResult }
-    Write-Host ("  实际释放: {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($cleanupResult.Bytes / 1MB), $cleanupResult.Succeeded, $cleanupResult.Skipped, $cleanupResult.Failed)
+    Write-Host ("  已删除文件大小: {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($cleanupResult.Bytes / 1MB), $cleanupResult.Succeeded, $cleanupResult.Skipped, $cleanupResult.Failed)
     foreach ($message in @($cleanupResult.Messages | Select-Object -First 3)) {
         Write-Host "  提示: $message"
     }
 }
 
 Write-Host ''
-Write-Host ("清理汇总: 实际释放 {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($allCleanup.Bytes / 1MB), $allCleanup.Succeeded, $allCleanup.Skipped, $allCleanup.Failed)
+Write-Host ("清理汇总: 已删除文件大小 {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($allCleanup.Bytes / 1MB), $allCleanup.Succeeded, $allCleanup.Skipped, $allCleanup.Failed)
 $systemDriveAfter = Get-SystemDriveSpace
 if ($null -ne $systemDriveBefore -and $null -ne $systemDriveAfter -and $systemDriveBefore.Name -eq $systemDriveAfter.Name) {
     $freeDelta = $systemDriveAfter.Free - $systemDriveBefore.Free

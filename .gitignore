@@ -1,0 +1,6 @@
+# Local release archives and temporary files are not source artifacts.
+/ClearnWindows.rar
+*.log
+*.tmp
+Thumbs.db
+Desktop.ini

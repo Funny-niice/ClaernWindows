@@ -1,5 +1,7 @@
 # 快速清理模式 Implementation Plan
 
+> 历史实施计划：复选框保留当时记录，不代表当前待办或验证状态。当前功能、运行方法和安全边界见仓库根目录 README；后续安全修复由 `tests/安全清理.tests.ps1` 验证。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 让清理脚本以一次模式选择执行日常或常规清理，并按需提供带最终确认的高级自定义选择。
