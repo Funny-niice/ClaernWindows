@@ -87,7 +87,9 @@ function Get-RunningApplicationWarnings {
 function Stop-ApplicationProcesses {
     param(
         [string[]]$ProcessNames,
-        [scriptblock]$StopProcessAction = { param($Name) Stop-Process -Name $Name -Force -ErrorAction Stop }
+        [scriptblock]$StopProcessAction = { param($Name) Stop-Process -Name $Name -Force -ErrorAction Stop },
+        [scriptblock]$ProcessProvider = { param($Name) Get-Process -Name $Name -ErrorAction SilentlyContinue },
+        [int]$WaitMilliseconds = 4000
     )
 
     $stopped = @()
@@ -96,6 +98,13 @@ function Stop-ApplicationProcesses {
     foreach ($processName in @($ProcessNames | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
         try {
             & $StopProcessAction $processName
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while (@(& $ProcessProvider $processName).Count -gt 0) {
+                if ($timer.ElapsedMilliseconds -ge $WaitMilliseconds) {
+                    throw '等待进程退出超时'
+                }
+                Start-Sleep -Milliseconds 100
+            }
             $stopped += $processName
         } catch {
             $failed += $processName
@@ -169,7 +178,8 @@ function New-CleanupResult {
         [Int64]$Succeeded = 0,
         [Int64]$Skipped = 0,
         [Int64]$Failed = 0,
-        [string[]]$Messages = @()
+        [string[]]$Messages = @(),
+        [string[]]$SkipMessages = @()
     )
 
     return [pscustomobject]@{
@@ -178,6 +188,7 @@ function New-CleanupResult {
         Skipped   = $Skipped
         Failed    = $Failed
         Messages  = @($Messages | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        SkipMessages = @($SkipMessages)
     }
 }
 
@@ -195,7 +206,42 @@ function Add-CleanupResult {
     $Target.Skipped += [Int64]$Source.Skipped
     $Target.Failed += [Int64]$Source.Failed
     $Target.Messages += @($Source.Messages)
+    $Target.SkipMessages += @($Source.SkipMessages)
     return $Target
+}
+
+function Get-LongCleanupPath {
+    param([string]$Path)
+
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($fullPath.Contains('~')) {
+        if (-not ('Cleaner.NativePaths' -as [type])) {
+            Add-Type -TypeDefinition @'
+namespace Cleaner {
+    public static class NativePaths {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        public static extern uint GetLongPathName(string path, System.Text.StringBuilder buffer, uint length);
+    }
+}
+'@
+        }
+        $buffer = New-Object Text.StringBuilder 32768
+        $length = [Cleaner.NativePaths]::GetLongPathName($fullPath, $buffer, $buffer.Capacity)
+        if ($length -eq 0 -or $length -ge $buffer.Capacity) { throw "无法展开短路径: $Path" }
+        $fullPath = $buffer.ToString().TrimEnd('\')
+    }
+    return $fullPath
+}
+
+function Get-DownloadsPaths {
+    if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Downloads' }
+    try {
+        $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop
+        $downloads = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
+        if ($downloads) { [Environment]::ExpandEnvironmentVariables($downloads) }
+    } catch {
+        # Keep the conventional Downloads boundary when the registry is unavailable.
+    }
 }
 
 function Assert-SafeCleanupPath {
@@ -204,16 +250,17 @@ function Assert-SafeCleanupPath {
     if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^[A-Za-z]:\\' -or $Path -match '[*?]') {
         throw "拒绝非本地绝对路径: $Path"
     }
-    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $fullPath = Get-LongCleanupPath -Path $Path
     if ($fullPath -eq [IO.Path]::GetPathRoot($fullPath).TrimEnd('\')) { throw "拒绝磁盘根目录: $Path" }
     $protected = @($env:USERPROFILE, $env:WINDIR, $env:LOCALAPPDATA, $env:APPDATA, $env:PROGRAMDATA,
         [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'),
         [Environment]::GetFolderPath('MyPictures'), [Environment]::GetFolderPath('MyMusic'),
         [Environment]::GetFolderPath('MyVideos'))
-    if ($env:USERPROFILE) { $protected += Join-Path $env:USERPROFILE 'Downloads' }
+    $downloadsPaths = @(Get-DownloadsPaths)
+    $protected += $downloadsPaths
     foreach ($entry in $protected) {
         if ([string]::IsNullOrWhiteSpace($entry)) { continue }
-        $entry = [IO.Path]::GetFullPath($entry).TrimEnd('\')
+        $entry = Get-LongCleanupPath -Path $entry
         if ($entry.Equals($fullPath, [StringComparison]::OrdinalIgnoreCase) -or
             $entry.StartsWith($fullPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
             throw "拒绝受保护目录或其父目录: $Path"
@@ -225,8 +272,10 @@ function Assert-SafeCleanupPath {
             throw "拒绝个人文件目录中的内容: $Path"
         }
     }
-    if ($env:USERPROFILE -and $fullPath.StartsWith((Join-Path $env:USERPROFILE 'Downloads') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        throw "拒绝下载目录中的内容: $Path"
+    foreach ($downloads in $downloadsPaths) {
+        if ($fullPath.StartsWith((Get-LongCleanupPath -Path $downloads) + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "拒绝下载目录中的内容: $Path"
+        }
     }
     $cursor = $fullPath
     while ($cursor) {
@@ -242,27 +291,40 @@ function Assert-SafeUserTempPath {
     param([string]$Path)
 
     Assert-SafeCleanupPath -Path $Path
-    $fullPath = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName.TrimEnd('\')
+    $fullPath = Get-LongCleanupPath -Path (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
     $allowed = @(
         (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'),
         (Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp')
     )
     foreach ($entry in $allowed) {
-        if ($fullPath.Equals($entry.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($fullPath.Equals((Get-LongCleanupPath -Path $entry), [StringComparison]::OrdinalIgnoreCase)) { return }
     }
     throw "临时目录不是标准 Windows 临时路径，已跳过: $Path"
 }
 
 function Remove-CleanupItem {
-    param([object]$Item, [object]$Result)
+    param([object]$Item, [object]$Result, [string]$RootPath)
 
     try {
-        Assert-SafeCleanupPath -Path $Item.FullName
+        if (-not $RootPath) {
+            Assert-SafeCleanupPath -Path $Item.FullName
+            $RootPath = Get-LongCleanupPath -Path $Item.FullName
+        }
+        $itemPath = Get-LongCleanupPath -Path $Item.FullName
+        if (-not ($itemPath.Equals($RootPath, [StringComparison]::OrdinalIgnoreCase) -or
+            $itemPath.StartsWith($RootPath + '\', [StringComparison]::OrdinalIgnoreCase))) {
+            throw "拒绝越界子项: $itemPath"
+        }
+        $Item = Get-Item -LiteralPath $itemPath -Force -ErrorAction Stop
+        if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "拒绝目录或文件链接: $itemPath" }
         if ($Item.PSIsContainer) {
+            $failedBefore = $Result.Failed
             foreach ($child in @(Get-ChildItem -LiteralPath $Item.FullName -Force -ErrorAction Stop)) {
-                Remove-CleanupItem -Item $child -Result $Result
+                Remove-CleanupItem -Item $child -Result $Result -RootPath $RootPath
             }
+            if ($Result.Failed -gt $failedBefore) { return }
             # Do not use recursive deletion: each child needs its own boundary check and result.
+            $Item.Attributes = $Item.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
             [IO.Directory]::Delete($Item.FullName, $false)
         } else {
             $length = [Int64]$Item.Length
@@ -283,6 +345,7 @@ function Get-DirectoryStats {
     [Int64]$existing = 0
 
     foreach ($path in (Normalize-Paths -Paths $Paths)) {
+        try { Assert-SafeCleanupPath -Path $path } catch { continue }
         if ($UserTemp) {
             try { Assert-SafeUserTempPath -Path $path } catch { continue }
         }
@@ -290,9 +353,20 @@ function Get-DirectoryStats {
             continue
         }
         $existing++
-        Get-ChildItem -LiteralPath $path -Force -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
-            $bytes += $_.Length
-            $count++
+        $pending = New-Object 'System.Collections.Generic.Stack[string]'
+        $pending.Push($path)
+        while ($pending.Count -gt 0) {
+            $directory = Get-Item -LiteralPath $pending.Pop() -Force -ErrorAction SilentlyContinue
+            if ($null -eq $directory -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            foreach ($child in @(Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction SilentlyContinue)) {
+                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if ($child.PSIsContainer) {
+                    $pending.Push($child.FullName)
+                } else {
+                    $bytes += $child.Length
+                    $count++
+                }
+            }
         }
     }
 
@@ -327,15 +401,15 @@ function Remove-DirectoryContents {
         try {
             Assert-SafeCleanupPath -Path $path
             if ($UserTemp) { Assert-SafeUserTempPath -Path $path }
+            $path = Get-LongCleanupPath -Path $path
         } catch {
             $result.Failed++
             $result.Messages += $_.Exception.Message
             continue
         }
         if (-not (Test-Path -LiteralPath $path)) {
-            Write-Host "  跳过，不存在: $path"
             $result.Skipped++
-            $result.Messages += "不存在: $path"
+            $result.SkipMessages += "不存在: $path"
             continue
         }
 
@@ -349,11 +423,11 @@ function Remove-DirectoryContents {
         }
         if ($children.Count -eq 0) {
             $result.Skipped++
-            $result.Messages += "没有可删除内容: $path"
+            $result.SkipMessages += "没有可删除内容: $path"
             continue
         }
         foreach ($child in $children) {
-            Remove-CleanupItem -Item $child -Result $result
+            Remove-CleanupItem -Item $child -Result $result -RootPath ([IO.Path]::GetFullPath($path).TrimEnd('\'))
         }
     }
     return $result
@@ -367,9 +441,11 @@ function Remove-FilePatterns {
         try {
             $parent = Split-Path -Parent $pattern
             $windows = [Environment]::GetFolderPath('Windows').TrimEnd('\')
+            $iconCache = Join-Path $env:LOCALAPPDATA 'IconCache.db'
             # System dump patterns intentionally enumerate Windows itself; deletion still checks each file.
-            if (-not ($parent.TrimEnd('\') -ieq $windows -and
-                (Split-Path -Leaf $pattern) -in @('MEMORY.DMP', '*.dmp'))) {
+            if (-not (($parent.TrimEnd('\') -ieq $windows -and
+                (Split-Path -Leaf $pattern) -in @('MEMORY.DMP', '*.dmp')) -or
+                $pattern -ieq $iconCache)) {
                 Assert-SafeCleanupPath -Path $parent
             }
             $files = @(Get-ChildItem -Path $pattern -Force -File -ErrorAction Stop)
@@ -380,7 +456,7 @@ function Remove-FilePatterns {
         }
         if ($files.Count -eq 0) {
             $result.Skipped++
-            $result.Messages += "没有匹配文件: $pattern"
+            $result.SkipMessages += "没有匹配文件: $pattern"
             continue
         }
         foreach ($file in $files) {
@@ -431,7 +507,7 @@ function Get-ChromiumCachePaths {
         }
     }
 
-    return Normalize-Paths -Paths $paths
+    return (Normalize-Paths -Paths $paths | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
 }
 
 function Get-OtherChromiumCachePaths {
@@ -508,7 +584,7 @@ function Get-UwpTempPaths {
         $paths += Join-Path $_.FullName 'LocalCache\CrashDumps'
     }
 
-    return Normalize-Paths -Paths $paths
+    return (Normalize-Paths -Paths $paths | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
 }
 
 function Get-GpuShaderCachePaths {
@@ -527,8 +603,7 @@ function Get-GpuShaderCachePaths {
 
 function Get-InternetCachePaths {
     $paths = @(
-        "$env:LOCALAPPDATA\Microsoft\Windows\INetCache",
-        "$env:LOCALAPPDATA\Microsoft\Windows\Temporary Internet Files"
+        "$env:LOCALAPPDATA\Microsoft\Windows\INetCache"
     )
 
     return Normalize-Paths -Paths $paths
@@ -537,9 +612,14 @@ function Get-InternetCachePaths {
 function Get-AppCrashDumpPaths {
     $paths = @(
         "$env:LOCALAPPDATA\CrashDumps",
-        "$env:LOCALAPPDATA\Microsoft\Windows\WER\Temp",
-        "$env:TEMP\CrashDumps"
+        "$env:LOCALAPPDATA\Microsoft\Windows\WER\Temp"
     )
+    try {
+        Assert-SafeUserTempPath -Path $env:TEMP
+        $paths += Join-Path $env:TEMP 'CrashDumps'
+    } catch {
+        # A nonstandard TEMP must not add unrelated application data to cleanup.
+    }
 
     return Normalize-Paths -Paths $paths
 }
@@ -564,6 +644,7 @@ function Get-DeliveryOptimizationPaths {
 }
 
 function Get-DevTempCachePaths {
+    try { Assert-SafeUserTempPath -Path $env:TEMP } catch { return @() }
     $patterns = @(
         "$env:TEMP\npm-*",
         "$env:TEMP\pip-*",
@@ -687,7 +768,7 @@ function Clean-DeliveryOptimizationCache {
 
 function Run-DismComponentCleanup {
     Write-Host "  运行 DISM 组件存储清理"
-    $dismOutput = & Dism.exe /Online /Cleanup-Image /StartComponentCleanup
+    & Dism.exe /Online /Cleanup-Image /StartComponentCleanup | Out-Host
     if ($LASTEXITCODE -eq 0) {
         return New-CleanupResult -Succeeded 1 -Messages @('DISM 组件存储清理已完成；实际释放空间由 DISM 输出。')
     }
@@ -1024,7 +1105,7 @@ if ($env:CLEANER_SELF_TEST -eq '1') {
         param($name)
         if ($name -eq 'firefox') { throw 'simulated stop failure' }
         [void]$stopTrace.Names.Add($name)
-    }
+    } -ProcessProvider { param($name) @() }
     Assert-Condition -Condition (($stopTrace.Names -join ',') -eq 'chrome' -and ($stopResult.Failed -join ',') -eq 'firefox') -Message 'Application close handling is incorrect.'
 
     $regularCloseNames = @(Get-RegularModeProcessesToClose -Warnings @(
@@ -1085,7 +1166,8 @@ if ($isAdmin) {
 }
 Write-Host ''
 Write-Host '说明: 本脚本不清理文档、下载、桌面、浏览器 Cookie、密码和历史记录。'
-Write-Host '      安全模式只清理可重建缓存；常规模式会额外清理当前用户的临时文件和错误报告。'
+Write-Host '      日常清理只清理可重建缓存；常规清理会额外清理当前用户的临时文件和错误报告。'
+Write-Host '      WebView2 缓存仅在高级自定义模式提供。'
 Write-Host '      高级自定义模式可选择回收站、更新缓存、DISM 等项目；之后仍需最终确认。'
 Write-Host ''
 Write-Host '开始扫描可清理项目，文件多时可能需要一会儿...'
@@ -1256,7 +1338,7 @@ foreach ($item in $selected) {
     }
     $allCleanup = Add-CleanupResult -Target $allCleanup -Source $cleanupResult
     Write-Host ("  已删除文件大小: {0:N1} MB；成功 {1}，跳过 {2}，失败 {3}" -f ($cleanupResult.Bytes / 1MB), $cleanupResult.Succeeded, $cleanupResult.Skipped, $cleanupResult.Failed)
-    foreach ($message in @($cleanupResult.Messages | Select-Object -First 3)) {
+    foreach ($message in @(($cleanupResult.Messages + $cleanupResult.SkipMessages) | Select-Object -First 3)) {
         Write-Host "  提示: $message"
     }
 }

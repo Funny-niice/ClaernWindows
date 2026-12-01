@@ -1,7 +1,7 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
-$scriptPath = (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..') -Filter '*.ps1' | Select-Object -First 1).FullName
-if ([string]::IsNullOrWhiteSpace($scriptPath)) {
+$scriptPath = Join-Path $PSScriptRoot '..\清理系统垃圾_安全版.ps1'
+if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     throw 'Cleaner script was not found.'
 }
 

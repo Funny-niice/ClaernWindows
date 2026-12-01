@@ -4,3 +4,6 @@
 *.tmp
 Thumbs.db
 Desktop.ini
+
+# Machine-local collaboration skills.
+/.agents/
